@@ -50,6 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage", type=int, default=1)
     parser.add_argument("--max_depth", type=float, default=1e3)
     parser.add_argument("--min_depth", type=float, default=1e-6)
+    parser.add_argument("--current_step", type=int, default=1000000000)
 
     parser.add_argument("--out_dir", type=str, default="./outputs", help="Output directory")
     parser.add_argument("--grayscale", action="store_true", help="Save grayscale depth PNG")
@@ -119,7 +120,17 @@ def _save_depth_outputs(depth: np.ndarray, out_base: Path, grayscale: bool) -> N
 
 def _load_checkpoint(model: Any2Full, ckpt_path: str, device: str) -> Any2Full:
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-    state = checkpoint.get("state_dict", checkpoint)
+    if isinstance(checkpoint, dict) and "model_args" in checkpoint:
+        for key, value in checkpoint["model_args"].items():
+            setattr(model.args, key, value)
+    if isinstance(checkpoint, dict) and "ema" in checkpoint:
+        state = checkpoint["ema"]
+    elif isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        state = checkpoint["state_dict"]
+    elif isinstance(checkpoint, dict) and "model" in checkpoint:
+        state = checkpoint["model"]
+    else:
+        state = checkpoint
     cleaned = OrderedDict((k.replace("module.", ""), v) for k, v in state.items())
     model.load_state_dict(cleaned, strict=True)
     return model

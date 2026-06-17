@@ -30,7 +30,7 @@ from dataload.kitti_dc_val_loader import KittiDCValDataset  # noqa: E402
 CHECKPOINT   = "pretrained/model_best_72epochs.pt"
 DATA_ROOT    = "datasets"          # dir_data for OMNI-DC
 SPLIT_JSON   = "thirdparty/OMNI-DC/data_json/kitti_dc_val_selection.json"
-OUT_DIR      = "eval_results/kitti_dc_test749_omnidc"
+OUT_DIR      = "eval_results/kitti_dc_1000_omnidc"
 BATCH_SIZE   = 4
 NUM_WORKERS  = 4
 EVAL_MIN     = 1e-4
@@ -92,7 +92,7 @@ def main():
     args.lidar_lines = 64
 
     dataset = KittiDCValDataset(DATA_ROOT + "/kitti_dc/depth_selection/val_selection_cropped")
-    dataset.samples = dataset.samples[:749]  # OMNI-DC test split
+    dataset.samples = dataset.samples[:1000]  # test split
     loader  = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False,
                          num_workers=NUM_WORKERS, pin_memory=(device.type == "cuda"))
 

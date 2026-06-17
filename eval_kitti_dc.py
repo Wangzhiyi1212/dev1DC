@@ -32,7 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--da_ckpt_path", type=str, default=None)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_workers", type=int, default=2)
-    parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N samples")
+    parser.add_argument("--limit", type=int, default=1000, help="Evaluate only the first N samples")
     parser.add_argument("--depth_scale", type=float, default=256.0, help="KITTI PNG depth scale")
     parser.add_argument("--min_depth", type=float, default=1e-6)
     parser.add_argument("--max_depth", type=float, default=1000.0, help="Model output clamp max depth")
@@ -42,12 +42,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no_clip_pred", dest="clip_pred", action="store_false")
     parser.add_argument("--disable_init_scailing", dest="init_scailing", action="store_false")
     parser.set_defaults(init_scailing=True)
+    parser.add_argument("--current_step", type=int, default=1000000000)
     parser.add_argument("--denoise", action="store_true")
     parser.add_argument("--denoise_threshold", type=float, default=2.0)
     parser.add_argument("--denoise_kernel_size", type=int, default=None)
     parser.add_argument("--denoise_min_valid", type=int, default=5)
-    parser.add_argument("--out_dir", type=str, default="eval_results/kitti_dc_val_vitb")
+    parser.add_argument("--out_dir", type=str, default="eval_results/kitti_dc_val_vitbb")
     parser.add_argument("--save_per_image", action="store_true")
+    parser.add_argument("--gpus", type=str, default=None, help="comma-separated GPU ids for 4-GPU sharding, e.g. 0,1,2,3")
+    parser.add_argument("--shard_gpu", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--shard_start", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--shard_end", type=int, default=None, help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -56,9 +61,18 @@ def load_checkpoint(model: Any2Full, ckpt_path: str, device: torch.device) -> No
         checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
     except TypeError:
         checkpoint = torch.load(ckpt_path, map_location=device)
-    state = checkpoint.get("state_dict", checkpoint)
-    cleaned = OrderedDict((k.replace("module.", ""), v) for k, v in state.items())
-    model.load_state_dict(cleaned, strict=True)
+    if isinstance(checkpoint, dict) and "model_args" in checkpoint:
+        for key, value in checkpoint["model_args"].items():
+            setattr(model.args, key, value)
+    if isinstance(checkpoint, dict) and "ema" in checkpoint:
+        state = checkpoint["ema"]
+    elif isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        state = checkpoint["state_dict"]
+    elif isinstance(checkpoint, dict) and "model" in checkpoint:
+        state = checkpoint["model"]
+    else:
+        state = checkpoint
+    model.load_any2full_state_dict(state)
 
 
 def make_model_args(args: argparse.Namespace) -> SimpleNamespace:
@@ -67,6 +81,7 @@ def make_model_args(args: argparse.Namespace) -> SimpleNamespace:
         init_scailing=args.init_scailing,
         min_depth=args.min_depth,
         max_depth=args.max_depth,
+        current_step=args.current_step,
     )
 
 
@@ -184,8 +199,66 @@ def write_outputs(args: argparse.Namespace, dataset: KittiDCValDataset, totals: 
             writer.writerows(per_image_rows)
 
 
+def _run_shard(args, gpu: int, shard_start: int, shard_end: int) -> None:
+    """Run eval on a dataset shard on one GPU, write partial JSON result."""
+    import json
+    device = torch.device(f"cuda:{gpu}")
+    dataset = KittiDCValDataset(args.data_root, depth_scale=args.depth_scale)
+    dataset.samples = dataset.samples[shard_start:shard_end]
+    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=2, pin_memory=False)
+    model = Any2Full(encoder=args.encoder, da_ckpt_path=args.da_ckpt_path, args=make_model_args(args))
+    load_checkpoint(model, args.checkpoint, torch.device("cpu"))
+    model = model.to(device).eval()
+    totals = empty_totals()
+    t0 = time.time()
+    with torch.no_grad():
+        for i, batch in enumerate(loader, 1):
+            rgb = batch["rgb"].to(device, non_blocking=True)
+            dep = batch["dep"].to(device, non_blocking=True)
+            gt  = batch["gt"].to(device, non_blocking=True)
+            pred = model({"rgb": rgb, "dep": dep})["pred"]
+            if args.clip_pred:
+                pred = pred.clamp(args.eval_min_depth, args.eval_max_depth)
+            valid = (gt[0] > args.eval_min_depth) & (gt[0] < args.eval_max_depth)
+            if not torch.any(valid):
+                continue
+            update_totals(totals, image_metrics(pred[0], gt[0], valid))
+            global_i = shard_start + i
+            if i == 1 or i % 50 == 0 or i == len(loader):
+                avg = averaged_metrics(totals)
+                print(f"[GPU{gpu}][{global_i}/{shard_end}] {time.time()-t0:.1f}s | {format_metrics(avg)}", flush=True)
+    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    (Path(args.out_dir) / f"partial_{gpu}.json").write_text(json.dumps(totals))
+
+
 def main() -> None:
+    import json, multiprocessing as mp
     args = parse_args()
+
+    # Multi-GPU sharding (Any2Full cannot use DataParallel)
+    if args.gpus:
+        gpu_ids = [int(g) for g in args.gpus.split(",")]
+        dataset = KittiDCValDataset(args.data_root, depth_scale=args.depth_scale)
+        if args.limit is not None:
+            dataset.samples = dataset.samples[:args.limit]
+        n = len(dataset.samples)
+        sz = (n + len(gpu_ids) - 1) // len(gpu_ids)
+        ctx = mp.get_context("spawn")
+        procs = []
+        for i, gpu in enumerate(gpu_ids):
+            s, e = i * sz, min((i + 1) * sz, n)
+            p = ctx.Process(target=_run_shard, args=(args, gpu, s, e))
+            p.start(); procs.append(p)
+        for p in procs: p.join()
+        totals = empty_totals()
+        for gpu in gpu_ids:
+            part = json.loads((Path(args.out_dir) / f"partial_{gpu}.json").read_text())
+            for k in totals: totals[k] += part[k]
+            (Path(args.out_dir) / f"partial_{gpu}.json").unlink()
+        write_outputs(args, dataset, totals, [])
+        print(f"Saved results to {Path(args.out_dir) / 'eval_kitti_dc.txt'}")
+        return
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     dataset = KittiDCValDataset(args.data_root, depth_scale=args.depth_scale)

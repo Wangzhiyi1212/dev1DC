@@ -1,6 +1,5 @@
 datasets
 pdfs
-*__pycache__
 outputs
 pretrained
 .vscode
@@ -10,3 +9,12 @@ eval_results
 method
 logs
 experiments
+experiments0
+details
+wandb
+thirdparty
+
+__pycache__/
+*.pyc
+*.pyo
+*.pyd

@@ -188,6 +188,13 @@ class SparseDepthEmbed(nn.Module):
             nn.GELU(),
             nn.Linear(embed_dim, embed_dim),
         )
+        # Identity init: local enrichment starts as pass-through of MDE features.
+        # scale_out=0 → effective scale=1; bias_out=0 → no additive perturbation.
+        # Mirrors the zero-init already applied to decoder FiLM heads in any2full.py.
+        nn.init.zeros_(self.rgbd_proj_s[-1].weight)
+        nn.init.zeros_(self.rgbd_proj_s[-1].bias)
+        nn.init.zeros_(self.rgbd_proj_b[-1].weight)
+        nn.init.zeros_(self.rgbd_proj_b[-1].bias)
        
         
     def interpolate_pos_encoding(self, x, w, h):

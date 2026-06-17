@@ -71,44 +71,109 @@ class Any2Full(nn.Module):
         
         if da_ckpt_path is not None:
             self.load_pretrainedDA(da_ckpt_path)
-            print("Monodcular Depth Model-Encoder FREEZE !!")
-            for name, var in self.pretrained.named_parameters():
-                if not 'prompt_depth' in name: 
-                    var.requires_grad = False
-            print("Monodcular Depth Model-Decoder Bias Tuning !!")
-            for name, var in self.depth_head.named_parameters():
-                var.requires_grad = False
+            if getattr(self.args, 'prompt_identity_init', True):
+                self.init_prompt_fusion_identity()
+            self.configure_trainable_parameters()
        
 
     
+    def init_prompt_fusion_identity(self):
+        """
+        Start the newly initialized decoder FiLM heads as an identity residual.
+
+        This keeps the frozen Depth Anything v2 path intact at step 0:
+        fused = (1 + 0) * mde_feat + 0.
+        """
+        for head in list(self.pretrained_prompt_depth_scale) + list(self.pretrained_prompt_depth_fusion):
+            last = head[-1]
+            if isinstance(last, nn.Linear):
+                nn.init.zeros_(last.weight)
+                if last.bias is not None:
+                    nn.init.zeros_(last.bias)
+
+    def configure_trainable_parameters(self):
+        mode = self._arg('prompt_train_mode', 'auto')
+        train_inner = bool(int(self._arg('train_inner_prompt_depth', 1)))
+        if mode == 'auto':
+            mode = 'sape_full' if train_inner else 'film'
+
+        print("Monodcular Depth Model-Encoder FREEZE !!")
+        for _, var in self.pretrained.named_parameters():
+            var.requires_grad = False
+
+        if mode == 'sape_full':
+            for name, var in self.pretrained.named_parameters():
+                if 'prompt_depth' in name or 'prompt_detph_norm' in name:
+                    var.requires_grad = True
+        elif mode == 'sape_le':
+            for name, var in self.pretrained.named_parameters():
+                if name.startswith('prompt_depth_embedding') or name.startswith('prompt_detph_norm'):
+                    var.requires_grad = True
+        elif mode == 'film':
+            pass
+        else:
+            raise ValueError(f'Unknown prompt_train_mode: {mode}')
+
+        for var in self.pretrained_prompt_depth_scale.parameters():
+            var.requires_grad = True
+        for var in self.pretrained_prompt_depth_fusion.parameters():
+            var.requires_grad = True
+
+        print("Monodcular Depth Model-Decoder FREEZE !!")
+        for _, var in self.depth_head.named_parameters():
+            var.requires_grad = False
+
+    def _arg(self, name, default):
+        return getattr(self.args, name, default) if self.args is not None else default
+
+    def _prompt_runtime_limits(self):
+        warmup_steps = int(self._arg('prompt_warmup_steps', 0) or 0)
+        current_step = int(self._arg('current_step', warmup_steps) or 0)
+        warmup_factor = 1.0 if warmup_steps <= 0 else min(1.0, current_step / max(1, warmup_steps))
+
+        scale_limit = float(self._arg('prompt_scale_limit', 1.0))
+        fusion_limit = float(self._arg('prompt_fusion_scale', 1.0))
+        final_scale_limit = self._arg('prompt_scale_final_limit', None)
+        final_fusion_limit = self._arg('prompt_fusion_final_scale', None)
+        if final_scale_limit is None:
+            final_scale_limit = scale_limit
+        if final_fusion_limit is None:
+            final_fusion_limit = fusion_limit
+
+        ramp_start = int(self._arg('prompt_capacity_ramp_start', -1))
+        if ramp_start < 0:
+            ramp_start = warmup_steps
+        ramp_steps = int(self._arg('prompt_capacity_ramp_steps', 0) or 0)
+        if ramp_steps > 0 and current_step > ramp_start:
+            ramp_t = min(1.0, (current_step - ramp_start) / max(1, ramp_steps))
+            scale_limit = scale_limit + (float(final_scale_limit) - scale_limit) * ramp_t
+            fusion_limit = fusion_limit + (float(final_fusion_limit) - fusion_limit) * ramp_t
+        elif ramp_steps == 0 and current_step >= ramp_start:
+            scale_limit = float(final_scale_limit)
+            fusion_limit = float(final_fusion_limit)
+
+        residual_mode = self._arg('prompt_residual_mode', 'raw')
+        if residual_mode != 'bounded':
+            return residual_mode, 1.0, 1.0, 1.0
+        return residual_mode, warmup_factor, scale_limit * warmup_factor, fusion_limit * warmup_factor
+
+
+    def load_any2full_state_dict(self, state: dict):
+        cleaned = {k.replace('module.', ''): v for k, v in state.items()}
+        self.load_state_dict(cleaned, strict=True)
 
     def load_pretrainedDA(self, da_ckpt_path):
         if os.path.exists(da_ckpt_path):
             Log.info(f'Loading pretrained DepthAnything checkpoint from {da_ckpt_path}')
             checkpoint = torch.load(da_ckpt_path, map_location='cpu')
-            if self.args.stage==1:
-                # Report missing keys
-                missing_keys = set(dict(self.named_parameters()).keys()) - set(checkpoint.keys())
-                print("\nMissing keys:")
-                for key in missing_keys:
-                    print(key)
-                self.load_state_dict(checkpoint, strict=False)
-                for name, var in self.pretrained.named_parameters():
-                    if 'prompt_depth_' in name:
-                        base_name = name.replace('prompt_depth_', '')
-                        if hasattr(self.pretrained, base_name):
-                            base_var = getattr(self.pretrained, base_name)
-                            var.data.copy_(base_var.data)
-                            print(f"Copied data from {base_name} to {name}")
-                            
-            
+            missing, unexpected = self.load_state_dict(checkpoint, strict=False)
+            print(f"Loaded DA-V2 weights: {len(checkpoint)} keys, "
+                  f"missing={len(missing)} unexpected={len(unexpected)}")
+            if missing:
+                print(f"  Missing (first 5): {missing[:5]}")
             del checkpoint
-            # Clear CUDA cache
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-           
-
-            
         else:
             Log.warn(f'Checkpoint {da_ckpt_path} not found')
     
@@ -140,21 +205,51 @@ class Any2Full(nn.Module):
         assert torch.isfinite(prompt_disparity).all(), "Input contains nan or inf"
 
 
+        _residual_mode, _warmup_factor, _eff_scale, _eff_fusion = self._prompt_runtime_limits()
+
         features= self.pretrained.get_intermediate_layers(rgb,prompt_disparity,self.intermediate_layer_idx[self.encoder], return_class_token=True)
         fused_features=[]
+        _scale_mags, _fusion_mags, _mde_mags = [], [], []
+        _scale_sats, _fusion_sats = [], []
         for i, x in enumerate(features):
             if i==0:
                 fused_x=x[0]
             else:
                 prompt_v = x[-1][0]
-                fused_x = (
-                    (self.pretrained_prompt_depth_scale[i-1](prompt_v) + 1) * x[0]
-                    + self.pretrained_prompt_depth_fusion[i-1](torch.cat((x[0], prompt_v), dim=-1))
-                )
+                mde_feat = x[0]
+                scale_v = self.pretrained_prompt_depth_scale[i-1](prompt_v)
+                fusion_v = self.pretrained_prompt_depth_fusion[i-1](torch.cat((mde_feat, prompt_v), dim=-1))
+                if _residual_mode == 'bounded':
+                    mde_mag = mde_feat.detach().abs().mean().clamp_min(1e-6)
+                    if _eff_scale > 0:
+                        scale_v = torch.tanh(scale_v / _eff_scale) * _eff_scale
+                    else:
+                        scale_v = torch.zeros_like(scale_v)
+                    fusion_bound = _eff_fusion * mde_mag
+                    if fusion_bound > 0:
+                        fusion_v = torch.tanh(fusion_v / fusion_bound) * fusion_bound
+                    else:
+                        fusion_v = torch.zeros_like(fusion_v)
+                    _scale_sats.append((scale_v.detach().abs() >= _eff_scale * 0.95).float().mean())
+                    _fusion_sats.append((fusion_v.detach().abs() >= fusion_bound * 0.95).float().mean())
+                fused_x = (scale_v + 1) * mde_feat + fusion_v
+                _scale_mags.append(scale_v.detach().abs().mean())
+                _fusion_mags.append(fusion_v.detach().abs().mean())
+                _mde_mags.append(mde_feat.detach().abs().mean())
             if self.use_clstoken:
                 fused_features.append([fused_x,x[1]])
             else:
                 fused_features.append([fused_x])
+        if _mde_mags:
+            _scale_mag = torch.stack(_scale_mags).mean()
+            _fusion_mag = torch.stack(_fusion_mags).mean()
+            _mde_mag = torch.stack(_mde_mags).mean().clamp_min(1e-6)
+        else:
+            _scale_mag = rgb.new_tensor(0.0)
+            _fusion_mag = rgb.new_tensor(0.0)
+            _mde_mag = rgb.new_tensor(1.0)
+        _scale_sat = torch.stack(_scale_sats).mean() if _scale_sats else rgb.new_tensor(0.0)
+        _fusion_sat = torch.stack(_fusion_sats).mean() if _fusion_sats else rgb.new_tensor(0.0)
             
         
         h, w = rgb.shape[-2:]
@@ -164,10 +259,12 @@ class Any2Full(nn.Module):
        
         
         self.infer_time=self.infer_time+time.time()-start_time
-        if self.args.init_scailing: 
+        if not self.training and self.args.init_scailing:
+            # Inference: least-squares alignment with sparse measurements (Sec 3.1)
             depth=self.disparity_to_depth(torch.clamp(self.init_scailing(disparity_pre,self.disparity_to_depth(prompt_depth)),min=1/self.args.max_depth))
             depth= torch.clamp(depth, min=self.args.min_depth, max=self.args.max_depth)
         else:
+            # Training: global scale+shift alignment (no least-squares, saves compute)
             bias_0,scale_0=self.get_depth_bias_scale(disparity_pre)
             disparity_pre_norm=(disparity_pre-bias_0.view(-1, 1, 1, 1).detach())/(scale_0.view(-1, 1, 1, 1).detach())
             depth = self.disparity_to_depth(torch.clamp(disparity_pre_norm*scale.view(-1, 1, 1, 1)+bias.view(-1, 1, 1, 1),min=1/self.args.max_depth))
@@ -186,7 +283,23 @@ class Any2Full(nn.Module):
             depth = self.unresize(depth, diff)
             disparity_pre = self.unresize(disparity_pre, diff)
         
-        output = {'pred': depth,  'disparity_pre': disparity_pre, 'disparity_ori': None,'prompt_depth_features': None, 'guidance': None, 'confidence': None}
+        output = {
+            'pred': depth,
+            'disparity_pre': disparity_pre,
+            'disparity_ori': None,
+            'prompt_depth_features': None,
+            'guidance': None,
+            'confidence': None,
+            # Fields expected by train.py
+            'prompt_delta_reg': _scale_mag * _mde_mag,
+            'fusion_delta_reg': _fusion_mag,
+            'prompt_warmup_factor': rgb.new_tensor(_warmup_factor),
+            'runtime_prompt_scale_limit': rgb.new_tensor(_eff_scale),
+            'runtime_prompt_fusion_scale': rgb.new_tensor(_eff_fusion),
+            'fusion_delta_ratio': _fusion_mag / _mde_mag,
+            'prompt_scale_saturation': _scale_sat,
+            'prompt_fusion_saturation': _fusion_sat,
+        }
         
         return output
     

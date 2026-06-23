@@ -147,15 +147,17 @@ class HypersimDataset(Dataset):
                 continue
             if scene.name not in df_cam.index:
                 continue
-            preview = scene / 'images' / 'scene_cam_00_final_preview'
-            geo     = scene / 'images' / 'scene_cam_00_geometry_hdf5'
-            if not preview.exists():
-                continue
-            for rgb_f in sorted(preview.glob('frame.*.tonemap.jpg')):
-                fid   = rgb_f.stem.split('.')[1]
-                dep_f = geo / f'frame.{fid}.depth_meters.hdf5'
-                if dep_f.exists():
-                    self.samples.append((str(rgb_f), str(dep_f), scene.name))
+            images_dir = scene / 'images'
+            for preview in sorted(images_dir.glob('scene_cam_*_final_preview')):
+                cam_id = preview.name.replace('_final_preview', '')
+                geo = images_dir / f'{cam_id}_geometry_hdf5'
+                if not geo.exists():
+                    continue
+                for rgb_f in sorted(preview.glob('frame.*.tonemap.jpg')):
+                    fid   = rgb_f.stem.split('.')[1]
+                    dep_f = geo / f'frame.{fid}.depth_meters.hdf5'
+                    if dep_f.exists():
+                        self.samples.append((str(rgb_f), str(dep_f), scene.name))
         print(f'[Hypersim]  {len(self.samples)} samples ({len(invalid_scenes)} invalid scenes filtered)')
 
     def __len__(self): return len(self.samples)

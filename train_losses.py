@@ -232,3 +232,74 @@ class DepthCompletionLoss(nn.Module):
             return _zero_like_loss(pred)
 
         return (1.0 - rssim[center_valid]).mean()
+
+
+class RampMetricLoss(nn.Module):
+    """
+    Optional Phase 1 RAMP-DC metric losses.
+
+    These losses operate in metric disparity space and are intended to be added
+    on top of the original normalized-disparity Any2Full objective.
+    """
+
+    def __init__(
+        self,
+        w_metric_disp=0.0,
+        w_metric_anchor=0.0,
+        w_align_anchor=0.0,
+    ):
+        super().__init__()
+        self.w_metric_disp = float(w_metric_disp)
+        self.w_metric_anchor = float(w_metric_anchor)
+        self.w_align_anchor = float(w_align_anchor)
+
+    def forward(
+        self,
+        model_out,
+        gt_depth,
+        gt_disp,
+        gt_valid,
+        sparse_depth,
+        sparse_disp,
+        sparse_valid,
+    ):
+        ref = model_out.get("p_final", None)
+        if ref is None:
+            ref = model_out["disparity_pre"]
+
+        p_final = model_out.get("p_final", None)
+        p_align = model_out.get("p_align", None)
+
+        zero = _zero_like_loss(ref)
+        if p_final is None:
+            return {
+                "metric_total": zero,
+                "metric_disp": zero,
+                "metric_anchor": zero,
+                "align_anchor": zero,
+            }
+
+        dense_valid = gt_valid.bool() & torch.isfinite(p_final) & torch.isfinite(gt_disp)
+        sparse_valid = sparse_valid.bool() & torch.isfinite(p_final) & torch.isfinite(sparse_disp)
+
+        metric_disp = _l1_loss(p_final, gt_disp, dense_valid)
+        metric_anchor = _l1_loss(p_final, sparse_disp, sparse_valid)
+
+        if p_align is None:
+            align_anchor = zero
+        else:
+            align_valid = sparse_valid & torch.isfinite(p_align)
+            align_anchor = _l1_loss(p_align, sparse_disp, align_valid)
+
+        total = (
+            self.w_metric_disp * metric_disp
+            + self.w_metric_anchor * metric_anchor
+            + self.w_align_anchor * align_anchor
+        )
+
+        return {
+            "metric_total": total,
+            "metric_disp": metric_disp,
+            "metric_anchor": metric_anchor,
+            "align_anchor": align_anchor,
+        }

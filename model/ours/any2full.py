@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from model.ours.depth_anything_v2.dpt import DPTHead
 from model.ours.prompt_dinov2 import DINOv2 as PromptDINOv2
+from model.ours.ramp_modules import DifferentiableMetricAlignment
 
 
 class Any2Full(nn.Module):
@@ -68,6 +69,13 @@ class Any2Full(nn.Module):
                                   out_channels=model_config['out_channels'],
                                   use_bn=self.use_bn,
                                   use_clstoken=self.use_clstoken)
+
+        self.use_dma = bool(int(self._arg('use_dma', 0)))
+        if self.use_dma:
+            self.metric_align = DifferentiableMetricAlignment(
+                eps=float(self._arg('dma_eps', 1e-6)),
+                min_points=int(self._arg('dma_min_points', 2)),
+            )
         
         if da_ckpt_path is not None:
             self.load_pretrainedDA(da_ckpt_path)
@@ -118,6 +126,11 @@ class Any2Full(nn.Module):
             var.requires_grad = True
         for var in self.pretrained_prompt_depth_fusion.parameters():
             var.requires_grad = True
+
+        for module_name in ['metric_align']:
+            if hasattr(self, module_name):
+                for var in getattr(self, module_name).parameters():
+                    var.requires_grad = True
 
         print("Monodcular Depth Model-Decoder FREEZE !!")
         for _, var in self.depth_head.named_parameters():
@@ -193,6 +206,13 @@ class Any2Full(nn.Module):
         elif resize_mode == 'resize':
             rgb, diff = self.resize_to_multiple(rgb, mode='bicubic')
             prompt_depth, diff = self.resize_to_multiple(prompt_depth,mode='nearest')
+
+        raw_sparse_depth = prompt_depth
+        min_depth = float(self._arg('min_depth', 1e-6))
+        raw_sparse_mask = (
+            torch.isfinite(raw_sparse_depth)
+            & (raw_sparse_depth > min_depth)
+        ).float()
         
         # Treat prompt depth as disparity
         prompt_disparity= self.disparity_to_depth(prompt_depth)
@@ -259,7 +279,26 @@ class Any2Full(nn.Module):
        
         
         self.infer_time=self.infer_time+time.time()-start_time
-        if not self.training and self.args.init_scailing:
+        p_align = None
+        p_final = None
+        sparse_disp = None
+        sparse_mask_out = raw_sparse_mask
+        align_info = {}
+        if self.use_dma:
+            p_align, sparse_disp, align_info = self.metric_align(
+                pred_disp=disparity_pre,
+                sparse_depth=raw_sparse_depth,
+                sparse_mask=raw_sparse_mask,
+            )
+            min_metric_disp = 1.0 / float(self._arg('max_depth', 80.0))
+            p_final = p_align.clamp_min(min_metric_disp)
+            depth = self.disparity_to_depth(p_final)
+            depth = torch.clamp(
+                depth,
+                min=float(self._arg('min_depth', 1e-6)),
+                max=float(self._arg('max_depth', 80.0)),
+            )
+        elif not self.training and self.args.init_scailing:
             # Inference: least-squares alignment with sparse measurements (Sec 3.1)
             depth=self.disparity_to_depth(torch.clamp(self.init_scailing(disparity_pre,self.disparity_to_depth(prompt_depth)),min=1/self.args.max_depth))
             depth= torch.clamp(depth, min=self.args.min_depth, max=self.args.max_depth)
@@ -279,14 +318,36 @@ class Any2Full(nn.Module):
         if resize_mode =='pad':
             depth = self.unpad(depth, pad)
             disparity_pre = self.unpad(disparity_pre, pad)
+            if self.use_dma:
+                p_align = self.unpad(p_align, pad)
+                p_final = self.unpad(p_final, pad)
+                sparse_disp = self.unpad(sparse_disp, pad)
+                sparse_mask_out = self.unpad(sparse_mask_out, pad)
         elif  resize_mode == 'resize':
             depth = self.unresize(depth, diff)
             disparity_pre = self.unresize(disparity_pre, diff)
+            if self.use_dma:
+                p_align = self.unresize(p_align, diff)
+                p_final = self.unresize(p_final, diff)
+                sparse_disp = self.unresize(sparse_disp, diff, mode='nearest')
+                sparse_mask_out = self.unresize(sparse_mask_out, diff, mode='nearest')
+                sparse_mask_out = (sparse_mask_out > 0.5).float()
         
         output = {
             'pred': depth,
             'disparity_pre': disparity_pre,
             'disparity_ori': None,
+            'p0': disparity_pre,
+            'p_align': p_align,
+            'p_final': p_final if self.use_dma else disparity_pre,
+            'sparse_disp': sparse_disp,
+            'sparse_mask': sparse_mask_out if self.use_dma else None,
+            'align_a': align_info.get('a', None),
+            'align_b': align_info.get('b', None),
+            'align_fit_ok': align_info.get('fit_ok', None),
+            'anchor_count': align_info.get('anchor_count', None),
+            'anchor_residual_before': align_info.get('anchor_residual_before', None),
+            'anchor_residual_after': align_info.get('anchor_residual_after', None),
             'prompt_depth_features': None,
             'guidance': None,
             'confidence': None,
@@ -447,13 +508,15 @@ class Any2Full(nn.Module):
             
         return resized_x, (new_h - h, new_w - w)
 
-    def unresize(self, x, size_diff):
+    def unresize(self, x, size_diff, mode='bilinear'):
         h_diff, w_diff = size_diff
         if h_diff == 0 and w_diff == 0:
             return x
         
         _, _, h, w = x.shape
-        return F.interpolate(x, size=(h - h_diff, w - w_diff), mode='bilinear', align_corners=True)
+        if mode in ['linear', 'bilinear', 'bicubic', 'trilinear']:
+            return F.interpolate(x, size=(h - h_diff, w - w_diff), mode=mode, align_corners=True)
+        return F.interpolate(x, size=(h - h_diff, w - w_diff), mode=mode)
 
     def get_depth_bias_scale(self, prompt_depth):
         # prompt_depth shape: B x H x W

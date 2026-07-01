@@ -61,6 +61,9 @@ def parse_args():
     p.add_argument("--max_depth", type=float, default=10.0)
     p.add_argument("--clip_pred", action="store_true", default=True)
     p.add_argument("--init_scailing", action="store_true", default=True)
+    p.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
+    p.add_argument("--dma_eps", type=float, default=1e-6)
+    p.add_argument("--dma_min_points", type=int, default=2)
     p.add_argument("--out_dir", default="eval_results/void")
     p.add_argument("--gpus", default=None)
     return p.parse_args()
@@ -131,6 +134,8 @@ def main():
     lines = [
         f"Dataset        : VOID-{args.density}",
         f"Checkpoint     : {args.checkpoint}",
+        f"Use DMA        : {args.use_dma}",
+        f"DMA eps/points : {args.dma_eps}/{args.dma_min_points}",
         f"Samples evaled : {totals['num_images']}",
         f"eval_min_depth : {args.eval_min_depth}",
         f"eval_max_depth : {args.eval_max_depth}",

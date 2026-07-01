@@ -51,6 +51,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_depth", type=float, default=1e3)
     parser.add_argument("--min_depth", type=float, default=1e-6)
     parser.add_argument("--current_step", type=int, default=1000000000)
+    parser.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
+    parser.add_argument("--dma_eps", type=float, default=1e-6)
+    parser.add_argument("--dma_min_points", type=int, default=2)
 
     parser.add_argument("--out_dir", type=str, default="./outputs", help="Output directory")
     parser.add_argument("--grayscale", action="store_true", help="Save grayscale depth PNG")

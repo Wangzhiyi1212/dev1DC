@@ -42,6 +42,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no_clip_pred", dest="clip_pred", action="store_false")
     parser.add_argument("--disable_init_scailing", dest="init_scailing", action="store_false")
     parser.set_defaults(init_scailing=True)
+    parser.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
+    parser.add_argument("--dma_eps", type=float, default=1e-6)
+    parser.add_argument("--dma_min_points", type=int, default=2)
     parser.add_argument("--current_step", type=int, default=1000000000)
     parser.add_argument("--denoise", action="store_true")
     parser.add_argument("--denoise_threshold", type=float, default=2.0)
@@ -82,6 +85,9 @@ def make_model_args(args: argparse.Namespace) -> SimpleNamespace:
         min_depth=args.min_depth,
         max_depth=args.max_depth,
         current_step=args.current_step,
+        use_dma=args.use_dma,
+        dma_eps=args.dma_eps,
+        dma_min_points=args.dma_min_points,
     )
 
 
@@ -174,6 +180,8 @@ def write_outputs(args: argparse.Namespace, dataset: KittiDCValDataset, totals: 
         f"Model min depth: {args.min_depth}",
         f"Model max depth: {args.max_depth}",
         f"Clip pred      : {args.clip_pred}",
+        f"Use DMA        : {args.use_dma}",
+        f"DMA eps/points : {args.dma_eps}/{args.dma_min_points}",
         "",
         "[per-image mean]",
         f"RMSE           {avg['rmse']:.4f}",

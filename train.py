@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 from model.ours.any2full import Any2Full
 from train_datasets import HypersimDataset, VKITTI2Dataset, TartanAirDataset, TrainDataset, build_balanced_distributed_sampler
-from train_losses import DepthCompletionLoss
+from train_losses import DepthCompletionLoss, RampMetricLoss
 from eval_kitti_dc import image_metrics, empty_totals, update_totals, averaged_metrics, global_metrics
 from eval_nyu import NYUValDataset
 from eval_void import VoidDataset
@@ -38,6 +38,8 @@ def parse_args():
                    help='starting optimizer step for warm-start continuation')
     p.add_argument('--resume_model',  default='',
                    help='raw model state_dict to load before training')
+    p.add_argument('--resume_any2full', default='',
+                   help='Any2Full checkpoint to load before training; prefers ema, then state_dict, then model')
     p.add_argument('--resume_ema',    default='',
                    help='EMA model state_dict to load before training')
     p.add_argument('--restore_checkpoint_model_args', action='store_true',
@@ -113,6 +115,19 @@ def parse_args():
                    help='optional debug regularizer for prompt perturbation energy')
     p.add_argument('--fusion_delta_reg_weight', type=float, default=0.0,
                    help='optional debug regularizer for additive fusion perturbation energy')
+    # RAMP-DC Phase 1: Differentiable Metric Alignment only
+    p.add_argument('--use_dma', type=int, default=0,
+                   help='enable forward-internal differentiable metric alignment')
+    p.add_argument('--dma_eps', type=float, default=1e-6,
+                   help='numeric epsilon for DMA affine solve')
+    p.add_argument('--dma_min_points', type=int, default=2,
+                   help='minimum sparse anchors required for DMA affine solve')
+    p.add_argument('--loss_w_metric_disp', type=float, default=0.0,
+                   help='weight for dense metric-disparity L1 on p_final')
+    p.add_argument('--loss_w_metric_anchor', type=float, default=0.0,
+                   help='weight for sparse-anchor metric-disparity L1 on p_final')
+    p.add_argument('--loss_w_align_anchor', type=float, default=0.0,
+                   help='weight for sparse-anchor metric-disparity L1 on p_align')
     p.add_argument('--loss_spike_threshold', type=float, default=-1.0,
                    help='optional finite-loss microbatch skip threshold; <=0 disables')
     p.add_argument('--prompt_identity_init', action=argparse.BooleanOptionalAction, default=True,
@@ -132,6 +147,22 @@ def parse_args():
     p.add_argument('--bad_batch_dir', default='')
     p.add_argument('--max_bad_batches', type=int, default=50)
     return p.parse_args()
+
+
+def select_checkpoint_state(checkpoint, keys=('ema', 'state_dict', 'model')):
+    if isinstance(checkpoint, dict):
+        for key in keys:
+            if key in checkpoint:
+                return checkpoint[key], key
+    return checkpoint, '<root>'
+
+
+def normalize_state_dict_keys(state):
+    if isinstance(state, dict):
+        keys = list(state.keys())
+        if keys and all(isinstance(k, str) and k.startswith('module.') for k in keys):
+            return {k[len('module.'):]: v for k, v in state.items()}, 'strip_module'
+    return state, 'as_is'
 
 
 def append_csv(path, row, fieldnames):
@@ -170,6 +201,12 @@ def model_runtime_config(args):
         'prompt_warmup_steps': args.prompt_warmup_steps,
         'prompt_delta_reg_weight': args.prompt_delta_reg_weight,
         'fusion_delta_reg_weight': args.fusion_delta_reg_weight,
+        'use_dma': args.use_dma,
+        'dma_eps': args.dma_eps,
+        'dma_min_points': args.dma_min_points,
+        'loss_w_metric_disp': args.loss_w_metric_disp,
+        'loss_w_metric_anchor': args.loss_w_metric_anchor,
+        'loss_w_align_anchor': args.loss_w_align_anchor,
         'loss_spike_threshold': args.loss_spike_threshold,
         'prompt_identity_init': args.prompt_identity_init,
     }
@@ -599,21 +636,20 @@ def main():
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=False,
                 gradient_as_bucket_view=True)
     model.module.args = args
-    if args.resume_model:
-        checkpoint = torch.load(args.resume_model, map_location='cpu')
+    resume_model_path = args.resume_any2full or args.resume_model
+    if resume_model_path:
+        checkpoint = torch.load(resume_model_path, map_location='cpu')
         if isinstance(checkpoint, dict) and 'model_args' in checkpoint and args.restore_checkpoint_model_args:
             for key, value in checkpoint['model_args'].items():
                 if hasattr(args, key):
                     setattr(args, key, value)
             model.module.args = args
-        state = checkpoint
-        if isinstance(checkpoint, dict) and 'model' in checkpoint:
-            state = checkpoint['model']
-        elif isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
-            state = checkpoint['state_dict']
+        state, state_key = select_checkpoint_state(checkpoint, keys=('ema', 'state_dict', 'model'))
+        state, key_norm = normalize_state_dict_keys(state)
         missing, unexpected = model.module.load_state_dict(state, strict=False)
         if is_main:
-            print(f'Loaded resume model from {args.resume_model}: '
+            label = 'resume Any2Full' if args.resume_any2full else 'resume model'
+            print(f'Loaded {label} from {resume_model_path} [{state_key}, {key_norm}]: '
                   f'missing={len(missing)} unexpected={len(unexpected)}')
             if isinstance(checkpoint, dict) and 'model_args' in checkpoint and not args.restore_checkpoint_model_args:
                 print('Checkpoint model_args ignored for continued training; using current CLI args.')
@@ -626,14 +662,11 @@ def main():
                     setattr(args, key, value)
             model.module.args = args
             ema.shadow.args = args
-        state = checkpoint
-        if isinstance(checkpoint, dict) and 'ema' in checkpoint:
-            state = checkpoint['ema']
-        elif isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
-            state = checkpoint['state_dict']
+        state, state_key = select_checkpoint_state(checkpoint, keys=('ema', 'state_dict', 'model'))
+        state, key_norm = normalize_state_dict_keys(state)
         missing, unexpected = ema.shadow.load_state_dict(state, strict=False)
         print(f'Loaded resume EMA from {args.resume_ema}: '
-              f'missing={len(missing)} unexpected={len(unexpected)}')
+              f'[{state_key}, {key_norm}] missing={len(missing)} unexpected={len(unexpected)}')
         if isinstance(checkpoint, dict) and 'model_args' in checkpoint and not args.restore_checkpoint_model_args:
             print('Checkpoint EMA model_args ignored for continued training; using current CLI args.')
 
@@ -686,6 +719,11 @@ def main():
         w_rssim=args.loss_w_rssim,
         disable_rssim=args.disable_rssim,
     )
+    ramp_criterion = RampMetricLoss(
+        w_metric_disp=args.loss_w_metric_disp,
+        w_metric_anchor=args.loss_w_metric_anchor,
+        w_align_anchor=args.loss_w_align_anchor,
+    )
     trainable_params = filter(lambda p: p.requires_grad, model.parameters())
     if args.use_adamw:
         optimizer = optim.AdamW(trainable_params, lr=args.lr, eps=1e-8, weight_decay=args.weight_decay)
@@ -701,6 +739,16 @@ def main():
             f'Prompt regularization: prompt_delta={args.prompt_delta_reg_weight:.3f} '
             f'fusion_delta={args.fusion_delta_reg_weight:.3f}'
         )
+        if args.use_dma:
+            print(
+                f'RAMP-DC Phase 1 DMA: enabled  eps={args.dma_eps:.1e} '
+                f'min_points={args.dma_min_points}  '
+                f'metric_loss_weights disp={args.loss_w_metric_disp:.3f} '
+                f'anchor={args.loss_w_metric_anchor:.3f} '
+                f'align={args.loss_w_align_anchor:.3f}'
+            )
+        else:
+            print('RAMP-DC Phase 1 DMA: disabled')
         if args.prompt_residual_mode == 'bounded':
             print(
                 f'Prompt bounded guard: scale_limit={args.prompt_scale_limit:.4f} '
@@ -718,7 +766,10 @@ def main():
             f'prompt_train_mode={args.prompt_train_mode} '
             f'identity_init={args.prompt_identity_init}'
         )
-        print('Training objective: Lssi + Lgm + Lanchor + Lr-ssim')
+        if args.use_dma:
+            print('Training objective: normalized Any2Full loss + optional DMA metric losses')
+        else:
+            print('Training objective: Lssi + Lgm + Lanchor + Lr-ssim')
 
     def lr_lambda(step):
         # step here is last_epoch (0-based optimizer step count)
@@ -758,7 +809,10 @@ def main():
     consecutive_bad       = 0
     _diag_dump_count      = 0
     _nd_cmp_done          = [False]
-    loss_keys = ['total', 'ssi', 'gm', 'anchor', 'rssim', 'disp_reg', 'prompt_reg']
+    loss_keys = [
+        'total', 'ssi', 'gm', 'anchor', 'rssim', 'disp_reg', 'prompt_reg',
+        'metric_total', 'metric_disp', 'metric_anchor', 'align_anchor',
+    ]
     if is_main and args.start_step > 0:
         print(f'Warm-start continuation from step {args.start_step}; '
               f'initial lr={scheduler.get_last_lr()[0]:.2e}; '
@@ -796,7 +850,11 @@ def main():
                 model.module.args = args
                 model_out     = model({'rgb': rgb, 'dep': sparse})
                 raw_disparity_pre = model_out['disparity_pre']
-                disparity_pre = raw_disparity_pre  # Loss in relative domain (paper Sec C.1); init_scailing is inference-only
+                if args.use_dma:
+                    disparity_pre = model_out['p_final']
+                else:
+                    # Loss in relative domain (paper Sec C.1); init_scailing is inference-only
+                    disparity_pre = raw_disparity_pre
 
                 eps = args.min_depth
                 if 'valid_mask' in batch:
@@ -870,6 +928,26 @@ def main():
                         loss_dict = criterion(
                             pred_nd, gt_nd, gt_nd, gt_valid, anchor_valid,
                         )
+                        if args.use_dma:
+                            metric_loss = ramp_criterion(
+                                model_out=model_out,
+                                gt_depth=gt,
+                                gt_disp=gt_disp,
+                                gt_valid=gt_valid,
+                                sparse_depth=sparse,
+                                sparse_disp=sp_disp,
+                                sparse_valid=anchor_valid,
+                            )
+                        else:
+                            zero_metric = raw_disparity_pre.sum() * 0.0
+                            metric_loss = {
+                                'metric_total': zero_metric,
+                                'metric_disp': zero_metric,
+                                'metric_anchor': zero_metric,
+                                'align_anchor': zero_metric,
+                            }
+                        loss_dict.update(metric_loss)
+                        loss_dict['total'] = loss_dict['total'] + metric_loss['metric_total']
                         raw_finite = torch.isfinite(raw_disparity_pre)
                         if args.disp_reg_weight > 0 and raw_finite.any():
                             disp_excess = torch.relu(
@@ -985,6 +1063,21 @@ def main():
                         'pred_sigma': as_float(pred_sigma_batch.mean()),
                         'gt_sigma': as_float(gt_sigma_batch.mean()),
                     }
+                    if args.use_dma:
+                        def _out_mean(key, default=0.0):
+                            value = model_out.get(key, None)
+                            if torch.is_tensor(value):
+                                return as_float(value.float().mean())
+                            return default
+
+                        prompt_diag.update({
+                            'dma_align_a': _out_mean('align_a', 1.0),
+                            'dma_align_b': _out_mean('align_b', 0.0),
+                            'dma_fit_rate': _out_mean('align_fit_ok', 0.0),
+                            'dma_anchor_count': _out_mean('anchor_count', 0.0),
+                            'dma_anchor_res_before': _out_mean('anchor_residual_before', 0.0),
+                            'dma_anchor_res_after': _out_mean('anchor_residual_after', 0.0),
+                        })
                     log_msg = (
                         f'step {step}/{args.total_steps} ep {ep_frac:.2f} | '
                         f'lr {lr_now:.2e} | loss {log_loss["total"]:.4f} | '
@@ -1004,6 +1097,19 @@ def main():
                         f'{prompt_diag["film_fusion_sat"]:.3f} '
                         f'sigma={prompt_diag["pred_sigma"]:.3e}/{prompt_diag["gt_sigma"]:.3e}'
                     )
+                    if args.use_dma:
+                        log_msg += (
+                            f' | dma a/b={prompt_diag["dma_align_a"]:.3e}/'
+                            f'{prompt_diag["dma_align_b"]:.3e} '
+                            f'fit={prompt_diag["dma_fit_rate"]:.2f} '
+                            f'anchors={prompt_diag["dma_anchor_count"]:.1f} '
+                            f'anc_raw/align={prompt_diag["dma_anchor_res_before"]:.3e}/'
+                            f'{prompt_diag["dma_anchor_res_after"]:.3e} '
+                            f'metric={log_loss["metric_total"]:.4f}/'
+                            f'{log_loss["metric_disp"]:.4f}/'
+                            f'{log_loss["metric_anchor"]:.4f}/'
+                            f'{log_loss["align_anchor"]:.4f}'
+                        )
                     print(log_msg)
 
                     train_row = {
@@ -1020,6 +1126,18 @@ def main():
                         'film_fusion_limit','fusion_delta_ratio','film_scale_sat','film_fusion_sat',
                         'pred_sigma','gt_sigma'
                     ]
+                    if args.use_dma:
+                        train_row.update({
+                            'metric_total': log_loss['metric_total'],
+                            'metric_disp': log_loss['metric_disp'],
+                            'metric_anchor': log_loss['metric_anchor'],
+                            'align_anchor': log_loss['align_anchor'],
+                        })
+                        train_fields.extend([
+                            'metric_total', 'metric_disp', 'metric_anchor', 'align_anchor',
+                            'dma_align_a', 'dma_align_b', 'dma_fit_rate', 'dma_anchor_count',
+                            'dma_anchor_res_before', 'dma_anchor_res_after',
+                        ])
                     if args.prompt_delta_reg_weight != 0 or args.fusion_delta_reg_weight != 0:
                         train_row['prompt_reg'] = log_loss['prompt_reg']
                     else:
@@ -1040,6 +1158,19 @@ def main():
                         }
                         if args.prompt_delta_reg_weight != 0 or args.fusion_delta_reg_weight != 0:
                             wandb_payload['train/prompt_reg'] = log_loss['prompt_reg']
+                        if args.use_dma:
+                            wandb_payload.update({
+                                'train/metric_total': log_loss['metric_total'],
+                                'train/metric_disp': log_loss['metric_disp'],
+                                'train/metric_anchor': log_loss['metric_anchor'],
+                                'train/align_anchor': log_loss['align_anchor'],
+                                'dma/align_a': prompt_diag['dma_align_a'],
+                                'dma/align_b': prompt_diag['dma_align_b'],
+                                'dma/fit_rate': prompt_diag['dma_fit_rate'],
+                                'dma/anchor_count': prompt_diag['dma_anchor_count'],
+                                'dma/anchor_res_before': prompt_diag['dma_anchor_res_before'],
+                                'dma/anchor_res_after': prompt_diag['dma_anchor_res_after'],
+                            })
                         wandb_payload.update({
                             'prompt/film_warmup': prompt_diag['film_warmup'],
                             'prompt/film_scale_limit': prompt_diag['film_scale_limit'],
@@ -1066,6 +1197,14 @@ def main():
 
                         rdp_min, rdp_p1, rdp_med, rdp_p99, rdp_max = _safe_quantile(raw_disparity_pre, [0.0, 0.01, 0.5, 0.99, 1.0])
                         dp_min, dp_p1, dp_med, dp_p99, dp_max = _safe_quantile(disparity_pre, [0.0, 0.01, 0.5, 0.99, 1.0])
+                        if args.use_dma and torch.is_tensor(model_out.get('p_align', None)):
+                            pa_min, pa_p1, pa_med, pa_p99, pa_max = _safe_quantile(model_out['p_align'], [0.0, 0.01, 0.5, 0.99, 1.0])
+                        else:
+                            pa_min = pa_p1 = pa_med = pa_p99 = pa_max = float('nan')
+                        p_align_msg = (
+                            f'p_align={pa_min:.3f}/{pa_p1:.3f}/{pa_med:.3f}/{pa_p99:.3f}/{pa_max:.3f} '
+                            if args.use_dma else ''
+                        )
                         pn_min, pn_p1, pn_med, pn_p99, pn_max = _safe_quantile(pred_nd, [0.0, 0.01, 0.5, 0.99, 1.0])
                         gn_min, gn_p1, gn_med, gn_p99, gn_max = _safe_quantile(gt_nd[gt_valid], [0.0, 0.01, 0.5, 0.99, 1.0])
 
@@ -1082,6 +1221,7 @@ def main():
                             f'sparse_std={ss_min:.3e}/{ss_p1:.3e}/{ss_med:.3e}/{ss_p99:.3e}/{ss_max:.3e} '
                             f'raw_disp={rdp_min:.3f}/{rdp_p1:.3f}/{rdp_med:.3f}/{rdp_p99:.3f}/{rdp_max:.3f} '
                             f'train_disp={dp_min:.3f}/{dp_p1:.3f}/{dp_med:.3f}/{dp_p99:.3f}/{dp_max:.3f} '
+                            f'{p_align_msg}'
                             f'pred_nd={pn_min:.2f}/{pn_p1:.2f}/{pn_med:.2f}/{pn_p99:.2f}/{pn_max:.2f} '
                             f'gt_nd={gn_min:.2f}/{gn_p1:.2f}/{gn_med:.2f}/{gn_p99:.2f}/{gn_max:.2f} '
                             f'dense_res_p50/p90/p99={dr_p50:.3f}/{dr_p90:.3f}/{dr_p99:.3f} '

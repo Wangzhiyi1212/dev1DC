@@ -13,6 +13,7 @@ set -euo pipefail
 : "${SCHEDULER_TOTAL_STEPS:=$TOTAL_STEPS}"
 : "${START_STEP:=0}"
 : "${RESUME_MODEL:=}"
+: "${RESUME_ANY2FULL:=}"
 : "${RESUME_EMA:=}"
 : "${BEST_RMSE:=inf}"
 : "${WARMUP_STEPS:=2000}"
@@ -48,6 +49,12 @@ set -euo pipefail
 : "${PROMPT_CAPACITY_RAMP_STEPS:=0}"
 : "${PROMPT_DELTA_REG_WEIGHT:=0.0}"
 : "${FUSION_DELTA_REG_WEIGHT:=0.0}"
+: "${USE_DMA:=0}"
+: "${DMA_EPS:=1e-6}"
+: "${DMA_MIN_POINTS:=2}"
+: "${LOSS_W_METRIC_DISP:=0.0}"
+: "${LOSS_W_METRIC_ANCHOR:=0.0}"
+: "${LOSS_W_ALIGN_ANCHOR:=0.0}"
 : "${TRAIN_INNER_PROMPT_DEPTH:=1}"
 : "${PROMPT_TRAIN_MODE:=sape_full}"
 : "${PROMPT_RESIDUAL_MODE:=raw}"
@@ -59,10 +66,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ_DIR="$(dirname "$SCRIPT_DIR")"
 OUT_DIR="$PROJ_DIR/experiments/$RUN_NAME"
+if [[ -n "$RESUME_ANY2FULL" && ! -f "$RESUME_ANY2FULL" && -f "$PROJ_DIR/$RESUME_ANY2FULL" ]]; then
+    RESUME_ANY2FULL="$PROJ_DIR/$RESUME_ANY2FULL"
+fi
 
 # ── Pre-launch checks ─────────────────────────────────────────────────────────
 [[ -f "$PROJ_DIR/train.py" ]]    || { echo "ERROR: train.py not found at $PROJ_DIR/train.py"; exit 1; }
 [[ -f "$DA_CKPT" ]]              || { echo "ERROR: DA checkpoint not found: $DA_CKPT"; exit 1; }
+[[ -z "$RESUME_ANY2FULL" || -f "$RESUME_ANY2FULL" ]] || { echo "ERROR: RESUME_ANY2FULL checkpoint not found: $RESUME_ANY2FULL"; exit 1; }
 [[ -d "$DATA_ROOT" ]]            || { echo "ERROR: data_root not found: $DATA_ROOT"; exit 1; }
 for ds in hypersim vkitti2 tartanair; do
     [[ -d "$DATA_ROOT/$ds" ]] || echo "WARNING: $DATA_ROOT/$ds not found"
@@ -85,6 +96,9 @@ WANDB_ARGS=()
 [[ "$USE_WANDB" == "1" ]] && WANDB_ARGS+=(--use_wandb --wandb_project "$WANDB_PROJECT")
 
 RESUME_ARGS=()
+if [[ -n "$RESUME_ANY2FULL" ]]; then
+    RESUME_ARGS+=(--resume_any2full "$RESUME_ANY2FULL")
+fi
 if [[ -n "$RESUME_MODEL" ]]; then
     RESUME_ARGS+=(--resume_model "$RESUME_MODEL")
 fi
@@ -112,6 +126,7 @@ TOTAL_STEPS:            $TOTAL_STEPS
 SCHEDULER_TOTAL_STEPS:  $SCHEDULER_TOTAL_STEPS
 START_STEP:             $START_STEP
 RESUME_MODEL:           ${RESUME_MODEL:-<none>}
+RESUME_ANY2FULL:        ${RESUME_ANY2FULL:-<none>}
 RESUME_EMA:             ${RESUME_EMA:-<none>}
 BEST_RMSE:              $BEST_RMSE
 WARMUP_STEPS:           $WARMUP_STEPS
@@ -137,6 +152,12 @@ PROMPT_CAPACITY_RAMP_START:$PROMPT_CAPACITY_RAMP_START
 PROMPT_CAPACITY_RAMP_STEPS:$PROMPT_CAPACITY_RAMP_STEPS
 PROMPT_DELTA_REG_WEIGHT:$PROMPT_DELTA_REG_WEIGHT
 FUSION_DELTA_REG_WEIGHT:$FUSION_DELTA_REG_WEIGHT
+USE_DMA:                $USE_DMA
+DMA_EPS:                $DMA_EPS
+DMA_MIN_POINTS:         $DMA_MIN_POINTS
+LOSS_W_METRIC_DISP:     $LOSS_W_METRIC_DISP
+LOSS_W_METRIC_ANCHOR:   $LOSS_W_METRIC_ANCHOR
+LOSS_W_ALIGN_ANCHOR:    $LOSS_W_ALIGN_ANCHOR
 TRAIN_INNER_PROMPT:     $TRAIN_INNER_PROMPT_DEPTH
 PROMPT_TRAIN_MODE:      $PROMPT_TRAIN_MODE
 PROMPT_RESIDUAL_MODE:   $PROMPT_RESIDUAL_MODE
@@ -209,6 +230,12 @@ export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
     --prompt_capacity_ramp_steps "$PROMPT_CAPACITY_RAMP_STEPS" \
     --prompt_delta_reg_weight "$PROMPT_DELTA_REG_WEIGHT" \
     --fusion_delta_reg_weight "$FUSION_DELTA_REG_WEIGHT" \
+    --use_dma "$USE_DMA" \
+    --dma_eps "$DMA_EPS" \
+    --dma_min_points "$DMA_MIN_POINTS" \
+    --loss_w_metric_disp "$LOSS_W_METRIC_DISP" \
+    --loss_w_metric_anchor "$LOSS_W_METRIC_ANCHOR" \
+    --loss_w_align_anchor "$LOSS_W_ALIGN_ANCHOR" \
     --train_inner_prompt_depth "$TRAIN_INNER_PROMPT_DEPTH" \
     --prompt_train_mode "$PROMPT_TRAIN_MODE" \
     --prompt_residual_mode "$PROMPT_RESIDUAL_MODE" \

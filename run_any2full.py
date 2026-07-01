@@ -54,6 +54,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
     parser.add_argument("--dma_eps", type=float, default=1e-6)
     parser.add_argument("--dma_min_points", type=int, default=2)
+    parser.add_argument("--use_da_frp", type=int, default=0, help="enable inference-only DA-FRP")
+    parser.add_argument("--frp_iters", type=int, default=2)
+    parser.add_argument("--frp_lam", type=float, default=0.2)
+    parser.add_argument("--frp_mu", type=float, default=0.05)
+    parser.add_argument("--frp_tau", type=float, default=2.0)
+    parser.add_argument("--frp_gamma_max", type=float, default=0.25)
+    parser.add_argument("--frp_residual_clip", type=float, default=0.05)
 
     parser.add_argument("--out_dir", type=str, default="./outputs", help="Output directory")
     parser.add_argument("--grayscale", action="store_true", help="Save grayscale depth PNG")
@@ -64,7 +71,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--denoise_kernel_size", type=int, default=None, help="Denoise kernel size (odd int)")
     parser.add_argument("--denoise_min_valid", type=int, default=5, help="Min valid neighbors for denoise")
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.use_da_frp:
+        args.use_dma = 1
+    return args
 
 
 def _load_rgb(path: str) -> torch.Tensor:

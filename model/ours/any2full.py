@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from model.ours.depth_anything_v2.dpt import DPTHead
 from model.ours.prompt_dinov2 import DINOv2 as PromptDINOv2
-from model.ours.ramp_modules import DifferentiableMetricAlignment
+from model.ours.ramp_modules import DifferentiableMetricAlignment, DensityAwareFRP
 
 
 class Any2Full(nn.Module):
@@ -70,11 +70,23 @@ class Any2Full(nn.Module):
                                   use_bn=self.use_bn,
                                   use_clstoken=self.use_clstoken)
 
-        self.use_dma = bool(int(self._arg('use_dma', 0)))
+        self.use_da_frp = bool(int(self._arg('use_da_frp', 0)))
+        self.use_dma = bool(int(self._arg('use_dma', 0))) or self.use_da_frp
+        if self.use_da_frp and self.args is not None:
+            self.args.use_dma = 1
         if self.use_dma:
             self.metric_align = DifferentiableMetricAlignment(
                 eps=float(self._arg('dma_eps', 1e-6)),
                 min_points=int(self._arg('dma_min_points', 2)),
+            )
+        if self.use_da_frp:
+            self.da_frp = DensityAwareFRP(
+                iters=int(self._arg('frp_iters', 2)),
+                lam=float(self._arg('frp_lam', 0.2)),
+                mu=float(self._arg('frp_mu', 0.05)),
+                tau=float(self._arg('frp_tau', 2.0)),
+                gamma_max=float(self._arg('frp_gamma_max', 0.25)),
+                residual_clip=float(self._arg('frp_residual_clip', 0.05)),
             )
         
         if da_ckpt_path is not None:
@@ -127,7 +139,7 @@ class Any2Full(nn.Module):
         for var in self.pretrained_prompt_depth_fusion.parameters():
             var.requires_grad = True
 
-        for module_name in ['metric_align']:
+        for module_name in ['metric_align', 'da_frp']:
             if hasattr(self, module_name):
                 for var in getattr(self, module_name).parameters():
                     var.requires_grad = True
@@ -284,6 +296,7 @@ class Any2Full(nn.Module):
         sparse_disp = None
         sparse_mask_out = raw_sparse_mask
         align_info = {}
+        frp_info = {}
         if self.use_dma:
             p_align, sparse_disp, align_info = self.metric_align(
                 pred_disp=disparity_pre,
@@ -291,7 +304,15 @@ class Any2Full(nn.Module):
                 sparse_mask=raw_sparse_mask,
             )
             min_metric_disp = 1.0 / float(self._arg('max_depth', 80.0))
-            p_final = p_align.clamp_min(min_metric_disp)
+            if self.use_da_frp:
+                p_final, frp_info = self.da_frp(
+                    p_align=p_align,
+                    sparse_disp=sparse_disp,
+                    sparse_mask=raw_sparse_mask,
+                    max_depth=float(self._arg('max_depth', 80.0)),
+                )
+            else:
+                p_final = p_align.clamp_min(min_metric_disp)
             depth = self.disparity_to_depth(p_final)
             depth = torch.clamp(
                 depth,
@@ -323,6 +344,8 @@ class Any2Full(nn.Module):
                 p_final = self.unpad(p_final, pad)
                 sparse_disp = self.unpad(sparse_disp, pad)
                 sparse_mask_out = self.unpad(sparse_mask_out, pad)
+                for key in list(frp_info.keys()):
+                    frp_info[key] = self.unpad(frp_info[key], pad)
         elif  resize_mode == 'resize':
             depth = self.unresize(depth, diff)
             disparity_pre = self.unresize(disparity_pre, diff)
@@ -332,6 +355,9 @@ class Any2Full(nn.Module):
                 sparse_disp = self.unresize(sparse_disp, diff, mode='nearest')
                 sparse_mask_out = self.unresize(sparse_mask_out, diff, mode='nearest')
                 sparse_mask_out = (sparse_mask_out > 0.5).float()
+                for key in list(frp_info.keys()):
+                    mode = 'nearest' if key in ('residual', 'density', 'gamma') else 'bilinear'
+                    frp_info[key] = self.unresize(frp_info[key], diff, mode=mode)
         
         output = {
             'pred': depth,
@@ -348,6 +374,10 @@ class Any2Full(nn.Module):
             'anchor_count': align_info.get('anchor_count', None),
             'anchor_residual_before': align_info.get('anchor_residual_before', None),
             'anchor_residual_after': align_info.get('anchor_residual_after', None),
+            'frp_residual': frp_info.get('residual', None),
+            'frp_density': frp_info.get('density', None),
+            'frp_gamma': frp_info.get('gamma', None),
+            'frp_delta': frp_info.get('delta', None),
             'prompt_depth_features': None,
             'guidance': None,
             'confidence': None,

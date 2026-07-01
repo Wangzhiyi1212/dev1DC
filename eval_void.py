@@ -64,9 +64,19 @@ def parse_args():
     p.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
     p.add_argument("--dma_eps", type=float, default=1e-6)
     p.add_argument("--dma_min_points", type=int, default=2)
+    p.add_argument("--use_da_frp", type=int, default=0, help="enable inference-only DA-FRP")
+    p.add_argument("--frp_iters", type=int, default=2)
+    p.add_argument("--frp_lam", type=float, default=0.2)
+    p.add_argument("--frp_mu", type=float, default=0.05)
+    p.add_argument("--frp_tau", type=float, default=2.0)
+    p.add_argument("--frp_gamma_max", type=float, default=0.25)
+    p.add_argument("--frp_residual_clip", type=float, default=0.05)
     p.add_argument("--out_dir", default="eval_results/void")
     p.add_argument("--gpus", default=None)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.use_da_frp:
+        args.use_dma = 1
+    return args
 
 
 def _run_shard(args, gpu, shard_start, shard_end):
@@ -136,6 +146,11 @@ def main():
         f"Checkpoint     : {args.checkpoint}",
         f"Use DMA        : {args.use_dma}",
         f"DMA eps/points : {args.dma_eps}/{args.dma_min_points}",
+        f"Use DA-FRP     : {args.use_da_frp}",
+        f"FRP iters      : {args.frp_iters}",
+        f"FRP lam/mu/tau : {args.frp_lam}/{args.frp_mu}/{args.frp_tau}",
+        f"FRP gamma max  : {args.frp_gamma_max}",
+        f"FRP residual clip: {args.frp_residual_clip}",
         f"Samples evaled : {totals['num_images']}",
         f"eval_min_depth : {args.eval_min_depth}",
         f"eval_max_depth : {args.eval_max_depth}",

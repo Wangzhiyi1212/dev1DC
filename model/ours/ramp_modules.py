@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class DifferentiableMetricAlignment(nn.Module):
@@ -94,3 +95,83 @@ class DifferentiableMetricAlignment(nn.Module):
         diff = torch.where(valid, (pred - target).abs(), torch.zeros_like(pred))
         denom = valid.flatten(1).sum(dim=1).clamp_min(1).to(dtype=pred.dtype)
         return diff.flatten(1).sum(dim=1) / denom
+
+
+class DensityAwareFRP(nn.Module):
+    """
+    Inference-only screened residual projection in disparity space.
+
+    DMA gives a global metric disparity p_align. FRP uses sparse residuals
+    around LiDAR anchors, screens the correction by local sparse density, and
+    keeps the update bounded.
+    """
+
+    def __init__(
+        self,
+        iters=2,
+        lam=0.2,
+        mu=0.05,
+        tau=2.0,
+        gamma_max=0.25,
+        residual_clip=0.05,
+        density_kernel=5,
+        eps=1e-6,
+    ):
+        super().__init__()
+        self.iters = int(iters)
+        self.lam = float(lam)
+        self.mu = float(mu)
+        self.tau = float(tau)
+        self.gamma_max = float(gamma_max)
+        self.residual_clip = float(residual_clip)
+        self.density_kernel = int(density_kernel)
+        self.eps = float(eps)
+
+    def forward(self, p_align, sparse_disp, sparse_mask, max_depth=80.0):
+        if p_align.ndim != 4 or p_align.shape[1] != 1:
+            raise ValueError(f"p_align must be [B,1,H,W], got {tuple(p_align.shape)}")
+        if sparse_disp.shape != p_align.shape:
+            raise ValueError(
+                f"sparse_disp shape {tuple(sparse_disp.shape)} must match p_align {tuple(p_align.shape)}"
+            )
+        if sparse_mask.shape != p_align.shape:
+            raise ValueError(
+                f"sparse_mask shape {tuple(sparse_mask.shape)} must match p_align {tuple(p_align.shape)}"
+            )
+
+        valid = (
+            (sparse_mask > 0)
+            & torch.isfinite(p_align)
+            & torch.isfinite(sparse_disp)
+        )
+        valid_f = valid.to(dtype=p_align.dtype)
+
+        residual = torch.where(valid, sparse_disp - p_align, torch.zeros_like(p_align))
+        if self.residual_clip > 0:
+            residual = residual.clamp(-self.residual_clip, self.residual_clip)
+
+        k = max(1, self.density_kernel)
+        pad = k // 2
+        density = F.avg_pool2d(valid_f, kernel_size=k, stride=1, padding=pad) * float(k * k)
+        gamma = density / (density + self.tau + self.eps)
+        gamma = gamma.clamp(min=0.0, max=self.gamma_max)
+
+        delta = torch.zeros_like(p_align)
+        lam = p_align.new_tensor(max(self.lam, 0.0))
+        mu = p_align.new_tensor(max(self.mu, 0.0))
+        eps = p_align.new_tensor(self.eps)
+        for _ in range(max(0, self.iters)):
+            smooth = F.avg_pool2d(delta, kernel_size=3, stride=1, padding=1)
+            numerator = lam * smooth + mu * valid_f * residual
+            denominator = lam + mu * valid_f + eps
+            delta = numerator / denominator
+
+        min_metric_disp = 1.0 / float(max_depth)
+        p_final = (p_align + gamma * delta).clamp_min(min_metric_disp)
+        info = {
+            "residual": residual,
+            "density": density,
+            "gamma": gamma,
+            "delta": delta,
+        }
+        return p_final, info

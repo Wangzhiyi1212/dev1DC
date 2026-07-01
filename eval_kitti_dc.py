@@ -45,6 +45,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
     parser.add_argument("--dma_eps", type=float, default=1e-6)
     parser.add_argument("--dma_min_points", type=int, default=2)
+    parser.add_argument("--use_da_frp", type=int, default=0, help="enable inference-only DA-FRP")
+    parser.add_argument("--frp_iters", type=int, default=2)
+    parser.add_argument("--frp_lam", type=float, default=0.2)
+    parser.add_argument("--frp_mu", type=float, default=0.05)
+    parser.add_argument("--frp_tau", type=float, default=2.0)
+    parser.add_argument("--frp_gamma_max", type=float, default=0.25)
+    parser.add_argument("--frp_residual_clip", type=float, default=0.05)
     parser.add_argument("--current_step", type=int, default=1000000000)
     parser.add_argument("--denoise", action="store_true")
     parser.add_argument("--denoise_threshold", type=float, default=2.0)
@@ -56,7 +63,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shard_gpu", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--shard_start", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--shard_end", type=int, default=None, help=argparse.SUPPRESS)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.use_da_frp:
+        args.use_dma = 1
+    return args
 
 
 def load_checkpoint(model: Any2Full, ckpt_path: str, device: torch.device) -> None:
@@ -88,6 +98,13 @@ def make_model_args(args: argparse.Namespace) -> SimpleNamespace:
         use_dma=args.use_dma,
         dma_eps=args.dma_eps,
         dma_min_points=args.dma_min_points,
+        use_da_frp=args.use_da_frp,
+        frp_iters=args.frp_iters,
+        frp_lam=args.frp_lam,
+        frp_mu=args.frp_mu,
+        frp_tau=args.frp_tau,
+        frp_gamma_max=args.frp_gamma_max,
+        frp_residual_clip=args.frp_residual_clip,
     )
 
 
@@ -182,6 +199,11 @@ def write_outputs(args: argparse.Namespace, dataset: KittiDCValDataset, totals: 
         f"Clip pred      : {args.clip_pred}",
         f"Use DMA        : {args.use_dma}",
         f"DMA eps/points : {args.dma_eps}/{args.dma_min_points}",
+        f"Use DA-FRP     : {args.use_da_frp}",
+        f"FRP iters      : {args.frp_iters}",
+        f"FRP lam/mu/tau : {args.frp_lam}/{args.frp_mu}/{args.frp_tau}",
+        f"FRP gamma max  : {args.frp_gamma_max}",
+        f"FRP residual clip: {args.frp_residual_clip}",
         "",
         "[per-image mean]",
         f"RMSE           {avg['rmse']:.4f}",

@@ -38,6 +38,8 @@ def _canonical_split(split: str) -> str:
         "indoors": "indoors",
         "outdoor": "outdoor",
         "outdoors": "outdoor",
+        "all": "all",
+        "overall": "all",
     }
     if split not in aliases:
         raise ValueError(f"Unknown DIODE split: {split}")
@@ -76,9 +78,13 @@ class DIODEDataset(Dataset):
     ):
         self.root = Path(root)
         self.split = _canonical_split(split)
-        self.paths = sorted((self.root / self.split).glob("**/*.png"))
+        if self.split == "all":
+            self.paths = sorted((self.root / "indoors").glob("**/*.png"))
+            self.paths += sorted((self.root / "outdoor").glob("**/*.png"))
+        else:
+            self.paths = sorted((self.root / self.split).glob("**/*.png"))
         if not self.paths:
-            raise FileNotFoundError(f"No RGB .png files found under {self.root / self.split}")
+            raise FileNotFoundError(f"No RGB .png files found for DIODE split {self.split} under {self.root}")
         self.sparse_ratio = sparse_ratio
         self.n_sparse = n_sparse
         self.seed = seed
@@ -117,7 +123,7 @@ class DIODEDataset(Dataset):
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--data_root", default="datasets/diode")
-    p.add_argument("--split", default="indoor", choices=["indoor", "indoors", "outdoor", "outdoors"])
+    p.add_argument("--split", default="indoor", choices=["indoor", "indoors", "outdoor", "outdoors", "all", "overall"])
     p.add_argument("--sparse_ratio", type=float, default=0.001)
     p.add_argument("--n_sparse", type=int, default=None)
     p.add_argument("--seed", type=int, default=42)

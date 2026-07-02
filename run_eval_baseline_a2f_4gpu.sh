@@ -105,14 +105,14 @@ for SPLIT in indoor outdoor; do
     --split "$SPLIT" \
     --sparse_ratio 0.001 \
     --eval_min_depth 0.6 \
-    --eval_max_depth 350.0 \
+    --eval_max_depth 80.0 \
     --pred_clip_min 0.6 \
-    --pred_clip_max 350.0 \
-    --max_depth 350.0 \
+    --pred_clip_max 80.0 \
+    --max_depth 80.0 \
     --use_dma 0 \
     --use_da_frp 0 \
     --current_step 1000000000 \
-    --out_dir "$OUT_ROOT/diode_${SPLIT}" \
+    --out_dir "$OUT_ROOT/diode_${SPLIT}_0p6_80" \
     --gpus "$GPUS"
 done
 
@@ -125,5 +125,5 @@ done
 echo "$OUT_ROOT/nyuv2/eval_nyu.txt"
 echo "$OUT_ROOT/ibims/eval_ibims.txt"
 for SPLIT in indoor outdoor; do
-  echo "$OUT_ROOT/diode_${SPLIT}/eval_diode.txt"
+  echo "$OUT_ROOT/diode_${SPLIT}_0p6_80/eval_diode.txt"
 done

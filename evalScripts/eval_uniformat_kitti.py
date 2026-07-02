@@ -7,6 +7,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 IMG_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 IMG_STD  = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
@@ -42,7 +44,7 @@ def metrics(pred, gt, valid):
                 rel_sum=(diff.abs()/g).sum().item(), valid_pixels=int(valid.sum()))
 
 def run_a2f(args_):
-    sys.path.insert(0, '.')
+    sys.path.insert(0, str(REPO_ROOT))
     from model.ours.any2full import Any2Full
     from types import SimpleNamespace
     margs = SimpleNamespace(stage=1, init_scailing=True, min_depth=1e-6, max_depth=1000.0)
@@ -53,7 +55,7 @@ def run_a2f(args_):
     return model
 
 def run_omnidc(args_):
-    OMNIDC_SRC = Path(__file__).parent / 'thirdparty/OMNI-DC/src'
+    OMNIDC_SRC = REPO_ROOT / 'thirdparty/OMNI-DC/src'
     sys.path.insert(0, str(OMNIDC_SRC))
     import importlib.util, copy
     spec = importlib.util.spec_from_file_location('omnidc_config', OMNIDC_SRC/'config.py')

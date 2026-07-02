@@ -16,9 +16,11 @@ from tqdm import tqdm
 from model.ours.any2full import Any2Full
 from train_datasets import HypersimDataset, VKITTI2Dataset, TartanAirDataset, TrainDataset, build_balanced_distributed_sampler
 from train_losses import DepthCompletionLoss, RampMetricLoss
-from eval_kitti_dc import image_metrics, empty_totals, update_totals, averaged_metrics, global_metrics
-from eval_nyu import NYUValDataset
-from eval_void import VoidDataset
+from evalScripts.eval_kitti_dc import image_metrics, empty_totals, update_totals, averaged_metrics, global_metrics
+from evalScripts.eval_nyu import NYUValDataset
+from evalScripts.eval_void import VoidDataset
+from evalScripts.eval_ibims import IBimsDataset
+from evalScripts.eval_diode import DIODEDataset
 
 
 def parse_args():
@@ -58,6 +60,10 @@ def parse_args():
     p.add_argument('--kitti_val_root',default='datasets/kitti_dc/depth_selection/val_selection_cropped')
     p.add_argument('--nyu_val_root',  default='datasets/nyudepthv2/val/official')
     p.add_argument('--void_val_root', default='datasets/void_release')
+    p.add_argument('--ibims_val_root',default='datasets/ibims')
+    p.add_argument('--diode_val_root',default='datasets/diode')
+    p.add_argument('--val_ibims_sparse_points', type=int, default=1000)
+    p.add_argument('--val_diode_sparse_ratio', type=float, default=0.001)
     p.add_argument('--val_samples',   type=int,   default=200,  help='# val images per dataset per eval')
     p.add_argument('--val_seed',      type=int,   default=2026, help='fixed seed for validation subset')
     p.add_argument('--val_num_workers', type=int, default=2)
@@ -460,7 +466,23 @@ class EMA:
 
 # ── Per-dataset validation ────────────────────────────────────────────────────
 @torch.no_grad()
-def _eval_dataset(eval_model, dataset, device, n_samples, seed, num_workers, eval_min, eval_max, vis_n=0):
+def _eval_dataset(
+    eval_model,
+    dataset,
+    device,
+    n_samples,
+    seed,
+    num_workers,
+    eval_min,
+    eval_max,
+    vis_n=0,
+    pred_min=None,
+    pred_max=None,
+    min_inclusive=False,
+    max_inclusive=False,
+    model_min_depth=None,
+    model_max_depth=None,
+):
     """Run evaluation on a subset of dataset. Returns (totals_dict, vis_images_list)."""
     rng = np.random.default_rng(seed)
     n = min(n_samples, len(dataset)) if n_samples > 0 else len(dataset)
@@ -469,18 +491,41 @@ def _eval_dataset(eval_model, dataset, device, n_samples, seed, num_workers, eva
     loader = DataLoader(sub, batch_size=1, num_workers=num_workers, pin_memory=(device.type == 'cuda'))
     totals = empty_totals()
     vis_images = []
-    for batch in loader:
-        rgb    = batch['rgb'].to(device)
-        sparse = batch['dep'].to(device)
-        gt     = batch['gt'].to(device)
-        pred   = eval_model({'rgb': rgb, 'dep': sparse})['pred'].float().clamp(eval_min, eval_max)
-        valid  = (gt[0] > eval_min) & (gt[0] < eval_max)
-        if not valid.any():
-            continue
-        update_totals(totals, image_metrics(pred[0], gt[0], valid))
-        if len(vis_images) < vis_n:
-            name = batch.get('name', [''])[0]
-            vis_images.append((name, rgb[0], sparse[0], pred[0], gt[0]))
+    clip_min = eval_min if pred_min is None else pred_min
+    clip_max = eval_max if pred_max is None else pred_max
+    model_args = getattr(eval_model, 'args', None)
+    old_model_args = {}
+    if model_args is not None:
+        for name, value in (('min_depth', model_min_depth), ('max_depth', model_max_depth)):
+            if value is not None:
+                old_model_args[name] = getattr(model_args, name, None)
+                setattr(model_args, name, value)
+    try:
+        for batch in loader:
+            rgb    = batch['rgb'].to(device)
+            sparse = batch['dep'].to(device)
+            gt     = batch['gt'].to(device)
+            pred   = eval_model({'rgb': rgb, 'dep': sparse})['pred'].float().clamp(clip_min, clip_max)
+            if 'valid' in batch:
+                valid = batch['valid'].to(device).bool()[0]
+                if valid.ndim == 2:
+                    valid = valid.unsqueeze(0)
+            else:
+                lower = (gt[0] >= eval_min) if min_inclusive else (gt[0] > eval_min)
+                upper = (gt[0] <= eval_max) if max_inclusive else (gt[0] < eval_max)
+                valid = lower & upper
+            if not valid.any():
+                continue
+            update_totals(totals, image_metrics(pred[0], gt[0], valid))
+            if len(vis_images) < vis_n:
+                name = batch.get('name', [''])
+                if isinstance(name, (list, tuple)):
+                    name = name[0]
+                vis_images.append((name, rgb[0], sparse[0], pred[0], gt[0]))
+    finally:
+        if model_args is not None:
+            for name, value in old_model_args.items():
+                setattr(model_args, name, value)
     return totals, vis_images
 
 
@@ -493,71 +538,103 @@ def run_val(model, args, device, step, wandb_run=None):
     world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     epoch = step * args.accum_steps * args.batch_size * world_size / (args.n_hypersim + args.n_vkitti2 + args.n_tartanair)
 
-    # ── KITTI DC ──────────────────────────────────────────────────────────────
-    try:
-        ds_kitti = KittiDCValDataset(args.kitti_val_root)
-        totals, vis_imgs = _eval_dataset(
-            model, ds_kitti, device,
-            n_samples=args.val_samples, seed=args.val_seed,
-            num_workers=args.val_num_workers,
-            eval_min=1e-4, eval_max=80.0,
-            vis_n=args.val_vis_samples if wandb_run else 0,
-        )
-        avg = averaged_metrics(totals); glob = global_metrics(totals)
-        print(f'[val {step}] KITTI-DC  RMSE={avg["rmse"]:.4f} MAE={avg["mae"]:.4f} '
-              f'REL={avg["rel"]:.4f} D1={avg["d1"]:.4f} D2={avg["d2"]:.4f} D3={avg["d3"]:.4f}')
-        all_metrics['kitti_rmse'] = avg['rmse']
-        for k, v in avg.items():
-            wandb_log[f'val/kitti/{k}'] = v
-        wandb_log['val/kitti/rmse_global'] = glob['rmse']
-        if wandb_run:
-            _add_vis_to_wandb(wandb_log, 'kitti', vis_imgs, step, args)
-    except Exception as e:
-        print(f'[val] KITTI skipped: {e}')
+    val_specs = [
+        dict(
+            tag='kitti', name='KITTI-DC', metric_key='kitti_rmse',
+            dataset=lambda: KittiDCValDataset(args.kitti_val_root),
+            eval_min=1e-4, eval_max=80.0, pred_min=1e-4, pred_max=80.0,
+            min_inclusive=False, max_inclusive=False, model_max_depth=80.0,
+        ),
+        dict(
+            tag='void1500', name='VOID-1500', metric_key='void1500_rmse',
+            dataset=lambda: VoidDataset(args.void_val_root, density=1500),
+            eval_min=0.2, eval_max=5.0, pred_min=0.1, pred_max=8.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=10.0,
+        ),
+        dict(
+            tag='void500', name='VOID-500', metric_key='void500_rmse',
+            dataset=lambda: VoidDataset(args.void_val_root, density=500),
+            eval_min=0.2, eval_max=5.0, pred_min=0.1, pred_max=8.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=10.0,
+        ),
+        dict(
+            tag='void150', name='VOID-150', metric_key='void150_rmse',
+            dataset=lambda: VoidDataset(args.void_val_root, density=150),
+            eval_min=0.2, eval_max=5.0, pred_min=0.1, pred_max=8.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=10.0,
+        ),
+        dict(
+            tag='nyu', name='NYU-D-V2', metric_key='nyu_rmse',
+            dataset=lambda: NYUValDataset(args.nyu_val_root, n_sparse=500, seed=args.val_seed),
+            eval_min=0.0, eval_max=10.0, pred_min=1e-6, pred_max=10.0,
+            min_inclusive=False, max_inclusive=True, model_max_depth=10.0,
+        ),
+        dict(
+            tag='ibims', name='iBims-1', metric_key='ibims_rmse',
+            dataset=lambda: IBimsDataset(
+                args.ibims_val_root,
+                n_sparse=args.val_ibims_sparse_points,
+                seed=args.val_seed,
+                eval_min_depth=0.1,
+                eval_max_depth=50.0,
+            ),
+            eval_min=0.1, eval_max=50.0, pred_min=0.1, pred_max=50.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=50.0,
+        ),
+        dict(
+            tag='diode_indoor', name='DIODE-indoor', metric_key='diode_indoor_rmse',
+            dataset=lambda: DIODEDataset(
+                args.diode_val_root,
+                split='indoor',
+                sparse_ratio=args.val_diode_sparse_ratio,
+                seed=args.val_seed,
+                eval_min_depth=0.6,
+                eval_max_depth=350.0,
+            ),
+            eval_min=0.6, eval_max=350.0, pred_min=0.6, pred_max=350.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=350.0,
+        ),
+        dict(
+            tag='diode_outdoor', name='DIODE-outdoor', metric_key='diode_outdoor_rmse',
+            dataset=lambda: DIODEDataset(
+                args.diode_val_root,
+                split='outdoor',
+                sparse_ratio=args.val_diode_sparse_ratio,
+                seed=args.val_seed,
+                eval_min_depth=0.6,
+                eval_max_depth=350.0,
+            ),
+            eval_min=0.6, eval_max=350.0, pred_min=0.6, pred_max=350.0,
+            min_inclusive=True, max_inclusive=True, model_max_depth=350.0,
+        ),
+    ]
 
-    # ── NYU Depth V2 ──────────────────────────────────────────────────────────
-    try:
-        ds_nyu = NYUValDataset(args.nyu_val_root, n_sparse=500, seed=args.val_seed)
-        totals, vis_imgs = _eval_dataset(
-            model, ds_nyu, device,
-            n_samples=args.val_samples, seed=args.val_seed,
-            num_workers=args.val_num_workers,
-            eval_min=1e-3, eval_max=10.0,
-            vis_n=args.val_vis_samples if wandb_run else 0,
-        )
-        avg = averaged_metrics(totals); glob = global_metrics(totals)
-        print(f'[val {step}] NYU-D-V2  RMSE={avg["rmse"]:.4f} MAE={avg["mae"]:.4f} '
-              f'REL={avg["rel"]:.4f} D1={avg["d1"]:.4f} D2={avg["d2"]:.4f} D3={avg["d3"]:.4f}')
-        all_metrics['nyu_rmse'] = avg['rmse']
-        for k, v in avg.items():
-            wandb_log[f'val/nyu/{k}'] = v
-        wandb_log['val/nyu/rmse_global'] = glob['rmse']
-        if wandb_run:
-            _add_vis_to_wandb(wandb_log, 'nyu', vis_imgs, step, args)
-    except Exception as e:
-        print(f'[val] NYU skipped: {e}')
-
-    # ── VOID-1500 ─────────────────────────────────────────────────────────────
-    try:
-        ds_void = VoidDataset(args.void_val_root, density=1500)
-        totals, vis_imgs = _eval_dataset(
-            model, ds_void, device,
-            n_samples=args.val_samples, seed=args.val_seed,
-            num_workers=args.val_num_workers,
-            eval_min=0.2, eval_max=5.0,
-            vis_n=args.val_vis_samples if wandb_run else 0,
-        )
-        avg = averaged_metrics(totals); glob = global_metrics(totals)
-        print(f'[val {step}] VOID-1500  RMSE={avg["rmse"]:.4f} MAE={avg["mae"]:.4f} '
-              f'REL={avg["rel"]:.4f} D1={avg["d1"]:.4f} D2={avg["d2"]:.4f} D3={avg["d3"]:.4f}')
-        all_metrics['void_rmse'] = avg['rmse']
-        for k, v in avg.items():
-            wandb_log[f'val/void1500/{k}'] = v
-        wandb_log['val/void1500/rmse_global'] = glob['rmse']
-        if wandb_run:
-            _add_vis_to_wandb(wandb_log, 'void1500', vis_imgs, step, args)
-    except Exception as e:
-        print(f'[val] VOID skipped: {e}')
+    for spec in val_specs:
+        try:
+            dataset = spec['dataset']()
+            totals, vis_imgs = _eval_dataset(
+                model, dataset, device,
+                n_samples=args.val_samples, seed=args.val_seed,
+                num_workers=args.val_num_workers,
+                eval_min=spec['eval_min'], eval_max=spec['eval_max'],
+                pred_min=spec['pred_min'], pred_max=spec['pred_max'],
+                min_inclusive=spec['min_inclusive'],
+                max_inclusive=spec['max_inclusive'],
+                model_min_depth=1e-6,
+                model_max_depth=spec['model_max_depth'],
+                vis_n=args.val_vis_samples if wandb_run else 0,
+            )
+            avg = averaged_metrics(totals); glob = global_metrics(totals)
+            print(f'[val {step}] {spec["name"]:<13} RMSE={avg["rmse"]:.4f} MAE={avg["mae"]:.4f} '
+                  f'REL={avg["rel"]:.4f} D1={avg["d1"]:.4f} D2={avg["d2"]:.4f} D3={avg["d3"]:.4f}')
+            all_metrics[spec['metric_key']] = avg['rmse']
+            for k, v in avg.items():
+                wandb_log[f'val/{spec["tag"]}/{k}'] = v
+            wandb_log[f'val/{spec["tag"]}/rmse_global'] = glob['rmse']
+            if wandb_run:
+                _add_vis_to_wandb(wandb_log, spec['tag'], vis_imgs, step, args)
+        except Exception as e:
+            print(f'[val] {spec["name"]} skipped: {e}')
 
     if wandb_run and wandb_log:
         import wandb as wandb_mod
@@ -1262,7 +1339,7 @@ def main():
                                 'best_score_before': best_rmse,
                                 **metrics,
                             }, ['step', 'best_score_before'] + list(metrics.keys()))
-                        rmse_vals = [metrics[k] for k in ('kitti_rmse', 'nyu_rmse', 'void_rmse') if k in metrics]
+                        rmse_vals = [v for k, v in metrics.items() if k.endswith('_rmse')]
                         score = sum(rmse_vals) / len(rmse_vals) if rmse_vals else float('inf')
                         if score < best_rmse:
                             best_rmse = score

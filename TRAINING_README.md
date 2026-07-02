@@ -114,7 +114,7 @@ python train.py --use_wandb --wandb_project my-any2full
 
 训练完成后验证模型：
 ```bash
-python eval_kitti_dc.py \
+python evalScripts/eval_kitti_dc.py \
     --data_root /data1/wzy/datasets/kitti_dc/depth_selection/val_selection_cropped \
     --checkpoint experiments/any2full_vitb_*/final.pth \
     --encoder vitb \

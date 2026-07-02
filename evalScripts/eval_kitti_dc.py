@@ -1,6 +1,7 @@
 import argparse
 import csv
 import math
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -8,6 +9,10 @@ from types import SimpleNamespace
 
 import torch
 from torch.utils.data import DataLoader
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from dataload.kitti_dc_val_loader import KittiDCValDataset
 from model.ours.any2full import Any2Full

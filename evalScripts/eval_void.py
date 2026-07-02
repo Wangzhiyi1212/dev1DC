@@ -1,8 +1,9 @@
-"""Zero-shot evaluation on VOID-150 dataset."""
+"""Zero-shot evaluation on VOID test split."""
 import argparse
 import json
 import math
 import multiprocessing as mp
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -12,8 +13,12 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from model.ours.any2full import Any2Full
-from eval_kitti_dc import (
+from evalScripts.eval_kitti_dc import (
     load_checkpoint, make_model_args, image_metrics,
     empty_totals, update_totals, averaged_metrics, global_metrics,
     format_metrics,
@@ -56,11 +61,15 @@ def parse_args():
     p.add_argument("--encoder", default="vitb", choices=["vits", "vitb", "vitl"])
     p.add_argument("--da_ckpt_path", default=None)
     p.add_argument("--eval_min_depth", type=float, default=0.2)
-    p.add_argument("--eval_max_depth", type=float, default=80.0)
+    p.add_argument("--eval_max_depth", type=float, default=5.0)
+    p.add_argument("--pred_clip_min", type=float, default=0.1)
+    p.add_argument("--pred_clip_max", type=float, default=8.0)
     p.add_argument("--min_depth", type=float, default=1e-6)
     p.add_argument("--max_depth", type=float, default=10.0)
     p.add_argument("--clip_pred", action="store_true", default=True)
+    p.add_argument("--no_clip_pred", dest="clip_pred", action="store_false")
     p.add_argument("--init_scailing", action="store_true", default=True)
+    p.add_argument("--current_step", type=int, default=1000000000)
     p.add_argument("--use_dma", type=int, default=0, help="enable RAMP-DC Phase 1 DMA")
     p.add_argument("--dma_eps", type=float, default=1e-6)
     p.add_argument("--dma_min_points", type=int, default=2)
@@ -71,6 +80,7 @@ def parse_args():
     p.add_argument("--frp_tau", type=float, default=2.0)
     p.add_argument("--frp_gamma_max", type=float, default=0.25)
     p.add_argument("--frp_residual_clip", type=float, default=0.05)
+    p.add_argument("--limit", type=int, default=None)
     p.add_argument("--out_dir", default="eval_results/void")
     p.add_argument("--gpus", default=None)
     args = p.parse_args()
@@ -82,6 +92,8 @@ def parse_args():
 def _run_shard(args, gpu, shard_start, shard_end):
     device = torch.device(f"cuda:{gpu}")
     dataset = VoidDataset(args.data_root, density=args.density)
+    if args.limit is not None:
+        dataset.samples = dataset.samples[:args.limit]
     dataset.samples = dataset.samples[shard_start:shard_end]
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=2)
     model = Any2Full(encoder=args.encoder, da_ckpt_path=args.da_ckpt_path, args=make_model_args(args))
@@ -93,8 +105,8 @@ def _run_shard(args, gpu, shard_start, shard_end):
         for i, batch in enumerate(loader, 1):
             rgb = batch["rgb"].to(device); dep = batch["dep"].to(device); gt = batch["gt"].to(device)
             pred = model({"rgb": rgb, "dep": dep})["pred"]
-            if args.clip_pred: pred = pred.clamp(args.eval_min_depth, args.eval_max_depth)
-            valid = (gt[0] > args.eval_min_depth) & (gt[0] < args.eval_max_depth)
+            if args.clip_pred: pred = pred.clamp(args.pred_clip_min, args.pred_clip_max)
+            valid = (gt[0] >= args.eval_min_depth) & (gt[0] <= args.eval_max_depth)
             if not torch.any(valid): continue
             update_totals(totals, image_metrics(pred[0], gt[0], valid))
             if i == 1 or i % 100 == 0 or i == len(loader):
@@ -106,6 +118,8 @@ def _run_shard(args, gpu, shard_start, shard_end):
 def main():
     args = parse_args()
     dataset = VoidDataset(args.data_root, density=args.density)
+    if args.limit is not None:
+        dataset.samples = dataset.samples[:args.limit]
     print(f"VOID-{args.density} test samples: {len(dataset)}")
 
     if args.gpus:
@@ -132,8 +146,8 @@ def main():
             for i, batch in enumerate(loader, 1):
                 rgb = batch["rgb"].to(device); dep = batch["dep"].to(device); gt = batch["gt"].to(device)
                 pred = model({"rgb": rgb, "dep": dep})["pred"]
-                if args.clip_pred: pred = pred.clamp(args.eval_min_depth, args.eval_max_depth)
-                valid = (gt[0] > args.eval_min_depth) & (gt[0] < args.eval_max_depth)
+                if args.clip_pred: pred = pred.clamp(args.pred_clip_min, args.pred_clip_max)
+                valid = (gt[0] >= args.eval_min_depth) & (gt[0] <= args.eval_max_depth)
                 if not torch.any(valid): continue
                 update_totals(totals, image_metrics(pred[0], gt[0], valid))
                 if i == 1 or i % 100 == 0 or i == len(loader):
@@ -152,8 +166,9 @@ def main():
         f"FRP gamma max  : {args.frp_gamma_max}",
         f"FRP residual clip: {args.frp_residual_clip}",
         f"Samples evaled : {totals['num_images']}",
-        f"eval_min_depth : {args.eval_min_depth}",
-        f"eval_max_depth : {args.eval_max_depth}",
+        f"Valid GT mask  : gt >= {args.eval_min_depth} and gt <= {args.eval_max_depth}",
+        f"Pred clip      : {args.clip_pred} [{args.pred_clip_min}, {args.pred_clip_max}]",
+        f"Depth scale    : 256.0",
         "", "[per-image mean]",
         f"RMSE           {avg['rmse']:.4f}", f"MAE            {avg['mae']:.4f}",
         f"iRMSE          {avg['irmse']:.4f}", f"iMAE           {avg['imae']:.4f}",

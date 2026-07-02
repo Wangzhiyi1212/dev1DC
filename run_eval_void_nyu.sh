@@ -12,7 +12,7 @@ cd /data1/wzy/ws/proj/Any2Full
 
 for DENSITY in 150 500 1500; do
   echo "=== VOID-${DENSITY} ==="
-  CUDA_VISIBLE_DEVICES=$GPUS $PYTHON eval_void.py \
+  CUDA_VISIBLE_DEVICES=$GPUS $PYTHON evalScripts/eval_void.py \
     --checkpoint "$CHECKPOINT" \
     --encoder vitb \
     --da_ckpt_path "$DA_CKPT" \
@@ -23,7 +23,7 @@ for DENSITY in 150 500 1500; do
 done
 
 echo "=== NYUDepthV2 ==="
-CUDA_VISIBLE_DEVICES=$GPUS $PYTHON eval_nyu.py \
+CUDA_VISIBLE_DEVICES=$GPUS $PYTHON evalScripts/eval_nyu.py \
   --checkpoint "$CHECKPOINT" \
   --encoder vitb \
   --da_ckpt_path "$DA_CKPT" \

@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import torch
 from torch.utils.data import DataLoader
 
-OMNIDC_SRC = Path(__file__).parent / "thirdparty/OMNI-DC/src"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OMNIDC_SRC = REPO_ROOT / "thirdparty/OMNI-DC/src"
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(OMNIDC_SRC))
 
 # Parse OMNI-DC's full config first (before other imports that use it at module level)
